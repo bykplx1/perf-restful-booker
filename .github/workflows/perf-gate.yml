@@ -1,0 +1,63 @@
+name: perf-gate
+
+# Blocking performance gate: runs the load profile against a fresh restful-booker
+# container and FAILS the pipeline if any budget threshold is breached.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  load-gate:
+    runs-on: ubuntu-latest
+
+    # restful-booker as a service container — reproducible, no Heroku cold-start.
+    services:
+      restfulbooker:
+        image: mwinteringham/restfulbooker
+        ports:
+          - 3001:3001
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install k6
+        run: |
+          sudo gpg -k
+          sudo gpg --no-default-keyring --keyring /usr/share/keyrings/k6-archive-keyring.gpg \
+            --keyserver hkp://keyserver.ubuntu.com:80 --recv-keys C5AD17C747E3415A3642D57D77C6C491D6AC1D69
+          echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] https://dl.k6.io/deb stable main" \
+            | sudo tee /etc/apt/sources.list.d/k6.list
+          sudo apt-get update
+          sudo apt-get install -y k6
+
+      - name: Wait for restful-booker to be ready
+        run: |
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:3001/ping; then echo "restful-booker up"; exit 0; fi
+            echo "waiting... ($i)"; sleep 2
+          done
+          echo "restful-booker never became ready"; exit 1
+
+      - name: Run k6 load gate
+        # CI runs a compressed profile (1m/2m/30s) to keep pipeline time sane while still
+        # exercising the same scenario + thresholds. Remove these envs for the full 9m run.
+        env:
+          BASE_URL: http://localhost:3001
+          LOAD_RAMP_UP: 1m
+          LOAD_HOLD: 2m
+          LOAD_RAMP_DOWN: 30s
+        run: |
+          mkdir -p reports
+          k6 run --out json=results.json src/load.js
+
+      - name: Upload HTML report
+        if: always() # upload even when the gate fails, so the breach is inspectable
+        uses: actions/upload-artifact@v4
+        with:
+          name: k6-load-report
+          path: |
+            reports/load-summary.html
+            results.json
+          if-no-files-found: warn
